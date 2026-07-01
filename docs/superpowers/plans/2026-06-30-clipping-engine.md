@@ -6,7 +6,9 @@
 
 **Architecture:** Because cameras record continuously and Trackman provides absolute timestamps, clip positions are pure arithmetic (`videoTime = anchor + (pitchTime − firstPitchTime)`) — no computer vision. The engine is a set of small single-responsibility modules (parse → sync → cut → upload → catalog) wired by a thin pipeline/CLI. Cutting runs locally on the machine holding the SanDisk footage; only finished clips and a Parquet catalog reach the cloud.
 
-**Tech Stack:** Python 3.11+, pandas + pyarrow (Trackman CSV + Parquet catalog), ffmpeg (system binary, via subprocess), boto3 (S3), pytest + moto (tests).
+**Tech Stack:** Python 3.11+, pandas + pyarrow (Trackman CSV + Parquet catalog), ffmpeg (system binary, via subprocess), boto3 (S3), pytest + a fake S3 client (tests).
+
+> **Environment note (2026-06-30):** This machine has Windows Long Path support disabled, so `moto` (originally planned for S3 mocking) cannot install. Tasks 6 and 9 instead use a small dict-backed **fake S3 client** defined once in `tests/conftest.py` and exposed as the `s3_client` fixture. It implements exactly the boto3 methods our code calls: `create_bucket`, `upload_file`, `get_object`, `list_objects_v2`. Also note `pip install -e .` may fail for the same long-path reason; tests still run because pytest is configured with `pythonpath = ["."]`.
 
 ## Global Constraints
 
@@ -89,7 +91,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "moto>=5.0"]
+dev = ["pytest>=8.0"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -566,22 +568,61 @@ git commit -m "feat: build and run ffmpeg clip extraction"
 
 **Files:**
 - Create: `clipping/uploader.py`
+- Create: `tests/conftest.py` (fake S3 client + `s3_client` fixture — shared with Task 9)
 - Create: `tests/test_uploader.py`
 
 **Interfaces:**
 - Consumes: nothing.
 - Produces:
   - `s3_key(season, game_id, pitch_id, angle) -> str` — returns `"{season}/{game_id}/{pitch_id}/{angle}.mp4"`.
-  - `upload_file(client, local_path, bucket, key) -> None` — uploads via boto3 client `upload_file`.
+  - `upload_file(client, local_path, bucket, key) -> None` — uploads via the client's `upload_file(Filename, Bucket, Key)` method (real boto3 or the fake).
+- Test fixture produced for later tasks:
+  - `s3_client` (pytest fixture) → a fresh `FakeS3Client` with methods `create_bucket(Bucket)`, `upload_file(filename, bucket, key)`, `get_object(Bucket, Key)`, `list_objects_v2(Bucket)`.
 
-- [ ] **Step 1: Write the failing test**
+**Why a fake instead of moto:** moto cannot install on this machine (Windows long paths disabled). The fake implements exactly the four boto3 methods our code touches, so the uploader/pipeline are tested against the same call contract without the dependency.
+
+- [ ] **Step 1: Write the fake S3 client fixture**
+
+`tests/conftest.py`:
+```python
+"""Shared test fixtures: a minimal in-memory stand-in for a boto3 S3 client."""
+
+import io
+
+import pytest
+
+
+class FakeS3Client:
+    """Implements only the S3 methods the engine calls."""
+
+    def __init__(self):
+        self.buckets: set[str] = set()
+        self.objects: dict[tuple[str, str], bytes] = {}
+
+    def create_bucket(self, Bucket, **kwargs):
+        self.buckets.add(Bucket)
+
+    def upload_file(self, filename, bucket, key, *args, **kwargs):
+        with open(filename, "rb") as fh:
+            self.objects[(bucket, key)] = fh.read()
+
+    def get_object(self, Bucket, Key):
+        return {"Body": io.BytesIO(self.objects[(Bucket, Key)])}
+
+    def list_objects_v2(self, Bucket, **kwargs):
+        contents = [{"Key": k} for (b, k) in self.objects if b == Bucket]
+        return {"Contents": contents}
+
+
+@pytest.fixture
+def s3_client():
+    return FakeS3Client()
+```
+
+- [ ] **Step 2: Write the failing test**
 
 `tests/test_uploader.py`:
 ```python
-import boto3
-import pytest
-from moto import mock_aws
-
 from clipping.uploader import s3_key, upload_file
 
 
@@ -589,25 +630,23 @@ def test_s3_key_scheme():
     assert s3_key("2026", "G1", "uid-a", "cf") == "2026/G1/uid-a/cf.mp4"
 
 
-@mock_aws
-def test_upload_puts_object(tmp_path):
-    client = boto3.client("s3", region_name="us-east-1")
-    client.create_bucket(Bucket="lmu-clips")
+def test_upload_puts_object(tmp_path, s3_client):
+    s3_client.create_bucket(Bucket="lmu-clips")
     f = tmp_path / "clip.mp4"
     f.write_bytes(b"fake-video")
 
-    upload_file(client, str(f), "lmu-clips", "2026/G1/uid-a/cf.mp4")
+    upload_file(s3_client, str(f), "lmu-clips", "2026/G1/uid-a/cf.mp4")
 
-    obj = client.get_object(Bucket="lmu-clips", Key="2026/G1/uid-a/cf.mp4")
+    obj = s3_client.get_object(Bucket="lmu-clips", Key="2026/G1/uid-a/cf.mp4")
     assert obj["Body"].read() == b"fake-video"
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **Step 3: Run test to verify it fails**
 
 Run: `python -m pytest tests/test_uploader.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'clipping.uploader'`
 
-- [ ] **Step 3: Write minimal implementation**
+- [ ] **Step 4: Write minimal implementation**
 
 `clipping/uploader.py`:
 ```python
@@ -622,15 +661,15 @@ def upload_file(client, local_path: str, bucket: str, key: str) -> None:
     client.upload_file(local_path, bucket, key)
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [ ] **Step 5: Run test to verify it passes**
 
 Run: `python -m pytest tests/test_uploader.py -v`
 Expected: PASS (2 passed)
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Commit**
 
 ```bash
-git add clipping/uploader.py tests/test_uploader.py
+git add clipping/uploader.py tests/conftest.py tests/test_uploader.py
 git commit -m "feat: add S3 key scheme and file upload"
 ```
 
@@ -927,11 +966,8 @@ git commit -m "feat: load per-game config with anchor timecode conversion"
 
 - [ ] **Step 1: Write the failing test**
 
-`tests/test_pipeline.py`:
+`tests/test_pipeline.py` (uses the `s3_client` fixture from `tests/conftest.py`, created in Task 6):
 ```python
-import boto3
-from moto import mock_aws
-
 from clipping.catalog import read_catalog
 from clipping.config import load_config
 from clipping.pipeline import run_game
@@ -944,16 +980,14 @@ def fake_clip(input_path, start, duration, output_path):
         fh.write(b"fake-clip")
 
 
-@mock_aws
-def test_run_game_uploads_clips_and_catalog(tmp_path):
-    client = boto3.client("s3", region_name="us-east-1")
+def test_run_game_uploads_clips_and_catalog(tmp_path, s3_client):
     cfg = load_config(SAMPLE)
-    client.create_bucket(Bucket=cfg.bucket)
+    s3_client.create_bucket(Bucket=cfg.bucket)
 
-    catalog_key = run_game(cfg, client, str(tmp_path), clip_fn=fake_clip)
+    catalog_key = run_game(cfg, s3_client, str(tmp_path), clip_fn=fake_clip)
 
     # 3 pitches x 3 angles = 9 clip objects, plus 1 catalog object.
-    listing = client.list_objects_v2(Bucket=cfg.bucket)
+    listing = s3_client.list_objects_v2(Bucket=cfg.bucket)
     keys = {o["Key"] for o in listing["Contents"]}
     assert len([k for k in keys if k.endswith(".mp4")]) == 9
     assert catalog_key == "catalog/2026/2026-03-01-LMU-vs-USD.parquet"
